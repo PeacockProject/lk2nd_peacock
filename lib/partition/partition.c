@@ -25,6 +25,7 @@
 #include <string.h>
 #include <compiler.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <arch.h>
 #include <lib/bio.h>
 #include <lib/partition.h>
@@ -43,6 +44,129 @@ struct mbr_part {
 	uint32_t lba_start;
 	uint32_t lba_length;
 } __PACKED;
+
+#define MBR_PROTECTIVE_TYPE 0xEE
+#define GPT_MAX_PARTITIONS 128
+#define GPT_MIN_ENTRY_SIZE 128
+
+static uint32_t read_le32(const uint8_t *p)
+{
+	return ((uint32_t)p[0]) |
+	       ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) |
+	       ((uint32_t)p[3] << 24);
+}
+
+static uint64_t read_le64(const uint8_t *p)
+{
+	return ((uint64_t)read_le32(p)) |
+	       ((uint64_t)read_le32(p + 4) << 32);
+}
+
+static bool gpt_entry_is_unused(const uint8_t *entry)
+{
+	int i;
+
+	for (i = 0; i < 16; ++i)
+		if (entry[i] != 0)
+			return false;
+
+	return true;
+}
+
+static int partition_publish_gpt(bdev_t *dev, const char *device)
+{
+	const uint8_t gpt_sig[] = {'E', 'F', 'I', ' ', 'P', 'A', 'R', 'T'};
+	uint64_t entries_lba, first_lba, last_lba;
+	uint32_t nentries, entry_size;
+	uint64_t entries_offset;
+	bnum_t current_block = (bnum_t)-1;
+	char subdevice[128];
+	int count = 0;
+	int err = 0;
+	uint32_t i;
+	uint8_t *header;
+	uint8_t *blk;
+
+	header = malloc(dev->block_size);
+	blk = malloc(dev->block_size);
+	if (!header || !blk) {
+		err = -1;
+		goto out;
+	}
+
+	err = bio_read(dev, header, dev->block_size, dev->block_size);
+	if (err < 0)
+		goto out;
+
+	if (memcmp(header, gpt_sig, sizeof(gpt_sig)) != 0) {
+		err = -1;
+		goto out;
+	}
+
+	entry_size = read_le32(header + 84);
+	nentries = read_le32(header + 80);
+	entries_lba = read_le64(header + 72);
+
+	if (entry_size < GPT_MIN_ENTRY_SIZE || entry_size > dev->block_size) {
+		dprintf(INFO, "partition: invalid GPT entry size: %u\n", entry_size);
+		err = -1;
+		goto out;
+	}
+
+	if (nentries > GPT_MAX_PARTITIONS)
+		nentries = GPT_MAX_PARTITIONS;
+
+	entries_offset = entries_lba * (uint64_t)dev->block_size;
+	for (i = 0; i < nentries; ++i) {
+		const uint64_t off = entries_offset + (uint64_t)i * entry_size;
+		const bnum_t block = off / dev->block_size;
+		const uint32_t boff = off % dev->block_size;
+		const uint8_t *entry;
+		size_t len;
+
+		if (block >= dev->block_count)
+			break;
+
+		if (block != current_block) {
+			err = bio_read_block(dev, blk, block, 1);
+			if (err < 0)
+				goto out;
+			current_block = block;
+		}
+
+		if (boff + entry_size > dev->block_size) {
+			dprintf(INFO, "partition: unsupported GPT entry crossing block boundary\n");
+			continue;
+		}
+
+		entry = blk + boff;
+		if (gpt_entry_is_unused(entry))
+			continue;
+
+		first_lba = read_le64(entry + 32);
+		last_lba = read_le64(entry + 40);
+		if (first_lba > last_lba || last_lba >= dev->block_count)
+			continue;
+
+		len = (size_t)(last_lba - first_lba + 1);
+		snprintf(subdevice, sizeof(subdevice), "%sp%u", device, i);
+		err = bio_publish_subdevice(device, subdevice, (bnum_t)first_lba, len);
+		if (err < 0) {
+			dprintf(INFO, "error publishing GPT subdevice '%s'\n", subdevice);
+			continue;
+		}
+
+		count++;
+	}
+
+	err = count;
+
+out:
+	free(header);
+	free(blk);
+	return err;
+}
 
 static status_t validate_mbr_partition(bdev_t *dev, const struct mbr_part *part)
 {
@@ -68,6 +192,7 @@ int partition_publish(const char *device, off_t offset)
 {
 	int err = 0;
 	int count = 0;
+	bool has_gpt = false;
 
 	// clear any partitions that may have already existed
 	partition_unpublish(device);
@@ -106,6 +231,9 @@ int partition_publish(const char *device, off_t offset)
 
 		/* validate each of the partition entries */
 		for (i=0; i < 4; i++) {
+			if (part[i].type == MBR_PROTECTIVE_TYPE)
+				has_gpt = true;
+
 			if (validate_mbr_partition(dev, &part[i]) >= 0) {
 				// publish it
 				char subdevice[128];
@@ -121,6 +249,14 @@ int partition_publish(const char *device, off_t offset)
 			}
 		}
 	} while(0);
+
+	if (has_gpt) {
+		/* Replace protective MBR entry with actual GPT entries. */
+		partition_unpublish(device);
+		err = partition_publish_gpt(dev, device);
+		if (err >= 0)
+			count = err;
+	}
 
 	bio_close(dev);
 
@@ -150,4 +286,3 @@ int partition_unpublish(const char *device)
 
 	return count;
 }
-

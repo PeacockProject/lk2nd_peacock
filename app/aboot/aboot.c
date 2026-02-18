@@ -609,8 +609,12 @@ unsigned char *update_cmdline(const char * cmdline)
 		cmdline_len += strlen(alarmboot_cmdline);
 	} else if ((target_build_variant_user() || device.charger_screen_enabled)
 			&& target_pause_for_battery_charge() && !boot_into_recovery) {
-		pause_at_bootup = 1;
-		cmdline_len += strlen(battchg_pause);
+		/*
+		 * Do not force androidboot.mode=charger for Peacock boots.
+		 * Samsung kernel marks poweroff_charging=1 from this flag and
+		 * then skips touchscreen init in board-jf.
+		 */
+		pause_at_bootup = 0;
 	}
 
 	if(target_use_signed_kernel() && auth_kernel_img) {
@@ -1652,6 +1656,14 @@ int boot_linux_from_mmc(void)
 	if (boot_into_recovery) {
 		if (partition_get_index("recovery") != INVALID_PTN) {
 			ptn_name = "recovery";
+		} else if (partition_multislot_is_supported() &&
+			   partition_get_index("boot_a") != INVALID_PTN) {
+			/*
+			 * A/B devices usually don't expose a separate "recovery"
+			 * partition. Reserve boot_a as recovery payload slot.
+			 */
+			ptn_name = "boot_a";
+			dprintf(INFO, "Recovery mode: no recovery partition, using %s\n", ptn_name);
 		}
 	}
 
@@ -4672,7 +4684,13 @@ void cmd_continue(const char *arg, void *data, unsigned sz)
 		exit_menu_keys_detection();
 #endif
 #if WITH_LK2ND_BOOT
-		lk2nd_boot();
+		/*
+		 * Keep "Recovery" menu deterministic: when recovery is explicitly
+		 * requested, skip lk2nd extlinux scan and jump straight to
+		 * boot_linux_from_mmc() recovery partition selection.
+		 */
+		if (!boot_into_recovery)
+			lk2nd_boot();
 #endif
 		boot_linux_from_mmc();
 	}
@@ -5492,6 +5510,7 @@ void aboot_init(const struct app_descriptor *app)
 	unsigned reboot_mode = 0;
 	int boot_err_type = 0;
 	int boot_slot = INVALID;
+	int initial_active_slot = INVALID;
 
 	/* Initialise wdog to catch early lk crashes */
 #if WDOG_SUPPORT
@@ -5524,6 +5543,7 @@ void aboot_init(const struct app_descriptor *app)
 	if (partition_multislot_is_supported())
 	{
 		boot_slot = partition_find_active_slot();
+		initial_active_slot = boot_slot;
 		if (boot_slot == INVALID)
 		{
 			boot_into_fastboot = true;
@@ -5655,7 +5675,23 @@ normal_boot:
 	{
 #if WITH_LK2ND_BOOT
 		if (!boot_into_recovery)
+		{
 			lk2nd_boot();
+			/*
+			 * For A/B layouts without a dedicated recovery partition, keep
+			 * normal boot in lk2nd filesystem/extlinux flow only.
+			 * If scan didn't find a bootable fs, drop to fastboot/menu
+			 * instead of falling back to active-slot Android boot image
+			 * (which may be reserved for recovery payload).
+			 */
+			if (partition_multislot_is_supported() &&
+			    partition_get_index("recovery") == INVALID_PTN)
+			{
+				dprintf(INFO,
+					"lk2nd fs scan did not boot; skipping Android slot fallback on A/B no-recovery layout\n");
+				goto fastboot;
+			}
+		}
 #endif
 
 		if (target_is_emmc_boot())
@@ -5682,7 +5718,22 @@ retry_boot:
 				boot_slot = partition_find_boot_slot();
 				partition_mark_active_slot(boot_slot);
 				if (boot_slot == INVALID)
+				{
+					/*
+					 * If all slots became unbootable during retry logic,
+					 * restore the original active slot metadata so fastboot
+					 * still has a valid current slot selected.
+					 */
+					if (initial_active_slot != INVALID)
+					{
+						dprintf(INFO,
+							"All slots unbootable, restoring active slot (%s) for fastboot\n",
+							SUFFIX_SLOT(initial_active_slot));
+						partition_activate_slot(initial_active_slot);
+						partition_mark_active_slot(initial_active_slot);
+					}
 					goto fastboot;
+				}
 			}
 
 			boot_err_type = boot_linux_from_mmc();

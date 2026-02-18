@@ -385,12 +385,6 @@ static bool expand_conf(struct label *label, const char *root)
 		return false;
 	}
 
-	/* lk2nd needs to patch the dtb to boot. */
-	if (!label->dtbdir && !label->dtb) {
-		dprintf(INFO, "Neither fdt nor fdtdir is specified\n");
-		return false;
-	}
-
 	if (label->dtbdir) {
 		if (!dtbfiles) {
 			dprintf(INFO, "The dtb-files for this device is not set\n");
@@ -431,15 +425,20 @@ static bool expand_conf(struct label *label, const char *root)
 			i++;
 		}
 	} else {
-		label->dtb = normalize_path(label->dtb, root);
+		if (label->dtb)
+			label->dtb = normalize_path(label->dtb, root);
 	}
 
-	if (!fs_file_exists(label->dtb)) {
+	if (label->dtb && !fs_file_exists(label->dtb)) {
 		dprintf(INFO, "FDT %s does not exist\n", label->dtb);
 		return false;
 	}
 
 	if (label->dtboverlays) {
+		if (!label->dtb) {
+			dprintf(INFO, "FDT overlays are set but no DTB was resolved\n");
+			return false;
+		}
 		i = 0;
 		while (label->dtboverlays[i]) {
 			label->dtboverlays[i] = normalize_path(label->dtboverlays[i], root);
@@ -539,6 +538,7 @@ static void lk2nd_boot_label(struct label *label)
 	void *scratch = target_get_scratch_address();
 	unsigned int kernel_size, ramdisk_size = 0;
 	struct load_addrs addrs;
+	enum boot_type boot_type = 0;
 	void *kernel_scratch;
 	int ret, i = 0;
 
@@ -574,43 +574,52 @@ static void lk2nd_boot_label(struct label *label)
 	}
 	memmove(addrs.kernel, kernel_scratch, kernel_size);
 
-	ret = fs_load_file(label->dtb, addrs.tags, MAX_TAGS_SIZE);
-	if (ret < 0) {
-		dprintf(INFO, "Failed to load the dtb: %d\n", ret);
-		return;
-	}
-	if (ret == MAX_TAGS_SIZE) {
-		dprintf(INFO, "DTB is too big\n");
-		return;
-	}
-
-	if (label->dtboverlays) {
-		ret = fdt_open_into(addrs.tags, addrs.tags, MAX_TAGS_SIZE);
+	if (label->dtb) {
+		ret = fs_load_file(label->dtb, addrs.tags, MAX_TAGS_SIZE);
 		if (ret < 0) {
-			dprintf(INFO, "Failed to open the dtb: %d\n", ret);
+			dprintf(INFO, "Failed to load the dtb: %d\n", ret);
+			return;
+		}
+		if (ret == MAX_TAGS_SIZE) {
+			dprintf(INFO, "DTB is too big\n");
 			return;
 		}
 
-		while (label->dtboverlays[i]) {
-			ret = fs_load_file(label->dtboverlays[i], scratch, scratch_size);
+		if (label->dtboverlays) {
+			ret = fdt_open_into(addrs.tags, addrs.tags, MAX_TAGS_SIZE);
 			if (ret < 0) {
-				dprintf(INFO, "Failed to load the dtb overlay %s: %d\n", label->dtboverlays[i], ret);
+				dprintf(INFO, "Failed to open the dtb: %d\n", ret);
 				return;
 			}
 
-			ret = fdt_overlay_apply(addrs.tags, scratch);
+			while (label->dtboverlays[i]) {
+				ret = fs_load_file(label->dtboverlays[i], scratch, scratch_size);
+				if (ret < 0) {
+					dprintf(INFO, "Failed to load the dtb overlay %s: %d\n", label->dtboverlays[i], ret);
+					return;
+				}
+
+				ret = fdt_overlay_apply(addrs.tags, scratch);
+				if (ret < 0) {
+					dprintf(INFO, "Failed to apply the dtb overlay %s: %d\n", label->dtboverlays[i], ret);
+					return;
+				}
+				i++;
+			}
+
+			ret = fdt_pack(addrs.tags);
 			if (ret < 0) {
-				dprintf(INFO, "Failed to apply the dtb overlay %s: %d\n", label->dtboverlays[i], ret);
+				dprintf(INFO, "Failed to pack the dtb: %d\n", ret);
 				return;
 			}
-			i++;
 		}
-
-		ret = fdt_pack(addrs.tags);
-		if (ret < 0) {
-			dprintf(INFO, "Failed to pack the dtb: %d\n", ret);
+	} else {
+		if (!lk2nd_device2nd_have_atags()) {
+			dprintf(INFO, "No DTB configured and ATAGS fallback is unavailable\n");
 			return;
 		}
+		boot_type |= BOOT_ATAGS_COPY;
+		dprintf(INFO, "No DTB configured, booting with ATAGS fallback\n");
 	}
 
 	if (label->initramfs) {
@@ -632,7 +641,7 @@ static void lk2nd_boot_label(struct label *label)
 		   label->cmdline,
 		   board_machtype(),
 		   addrs.ramdisk, ramdisk_size,
-		   0);
+		   boot_type);
 }
 
 /**

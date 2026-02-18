@@ -483,6 +483,9 @@ int target_cont_splash_screen(void)
 	case MSM8960:
 	case MSM8960AB:
 	case APQ8060AB:
+	case APQ8064:
+	case APQ8064AA:
+	case APQ8064AB:
 	case MSM8260AB:
 	case MSM8660AB:
 		return 1;

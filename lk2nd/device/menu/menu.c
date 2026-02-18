@@ -17,6 +17,7 @@
 #include <lk2nd/version.h>
 
 #include "../device.h"
+#include "peacock_logo.h"
 
 // Defined in app/aboot/aboot.c
 extern void cmd_continue(const char *arg, void *data, unsigned sz);
@@ -285,10 +286,90 @@ void display_fastboot_menu(void)
 }
 
 void display_default_image_on_screen(void);
+static void draw_centered_boot_logo(struct fbcon_config *fb)
+{
+	unsigned y;
+	unsigned bytes_per_bpp;
+	unsigned dst_x_off, dst_y_off;
+	unsigned draw_w, draw_h;
+	unsigned src_w = PEACOCK_LOGO_WIDTH;
+	unsigned src_h = PEACOCK_LOGO_HEIGHT;
+	uint8_t *base = fb->base;
+
+	if (!fb || !base)
+		return;
+
+	bytes_per_bpp = fb->bpp / 8;
+	if (bytes_per_bpp < 2)
+		return;
+
+	/* Fit full source image inside framebuffer, preserving aspect ratio. */
+	draw_w = fb->width;
+	draw_h = (unsigned)(((uint64_t)src_h * draw_w) / src_w);
+	if (draw_h > fb->height) {
+		draw_h = fb->height;
+		draw_w = (unsigned)(((uint64_t)src_w * draw_h) / src_h);
+	}
+	if (!draw_w || !draw_h)
+		return;
+
+	dst_x_off = (fb->width - draw_w) / 2;
+	dst_y_off = (fb->height - draw_h) / 2;
+
+	for (y = 0; y < draw_h; ++y) {
+		unsigned src_y = (unsigned)(((uint64_t)y * src_h) / draw_h);
+		uint8_t *dst_row = base + ((dst_y_off + y) * fb->width + dst_x_off) * bytes_per_bpp;
+		uint32_t row_start = peacock_logo_row_offsets[src_y];
+		uint32_t row_end = peacock_logo_row_offsets[src_y + 1];
+		uint32_t r;
+
+		for (r = row_start; r < row_end; ++r) {
+			uint32_t run_x = peacock_logo_runs[r].x;
+			uint32_t run_len = peacock_logo_runs[r].len;
+			uint32_t run_end = run_x + run_len;
+			uint32_t clip_start = (uint32_t)(((uint64_t)run_x * draw_w) / src_w);
+			uint32_t clip_end = (uint32_t)((((uint64_t)run_end * draw_w) + src_w - 1) / src_w);
+			uint32_t draw_len, i;
+			uint8_t *dst;
+
+			if (clip_start >= clip_end)
+				continue;
+			clip_end = min(clip_end, draw_w);
+
+			draw_len = clip_end - clip_start;
+			dst = dst_row + clip_start * bytes_per_bpp;
+
+			if (bytes_per_bpp == 2) {
+				for (i = 0; i < draw_len; ++i) {
+					dst[0] = 0xff;
+					dst[1] = 0xff;
+					dst += 2;
+				}
+				continue;
+			}
+
+			for (i = 0; i < draw_len; ++i) {
+				dst[0] = 0xff;
+				dst[1] = 0xff;
+				dst[2] = 0xff;
+				if (bytes_per_bpp > 3)
+					dst[3] = 0xff;
+				dst += bytes_per_bpp;
+			}
+		}
+	}
+}
+
 void display_default_image_on_screen(void)
 {
 	struct fbcon_config *fb = fbcon_display();
 	int y, incr;
+
+	if (!fb)
+		return;
+
+	fbcon_clear();
+	draw_centered_boot_logo(fb);
 
 	/*
 	 * Make sure the specified line lenght fits on the screen.
