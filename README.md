@@ -1,5 +1,97 @@
 ![An image of multiple devices showing lk2nd menu](Documentation/.assets/header.jpg)
 
+# lk2nd_peacock
+
+This is the PeacockProject fork of [lk2nd](https://github.com/msm8916-mainline/lk2nd),
+the Qualcomm secondary bootloader. It is the bootloader PeacockOS uses on
+Qualcomm devices, built through the SoC-wide `peacock-ports/device/lk2nd-<soc>/`
+ports.
+
+## What the fork adds
+
+The fork is not just visual. The Peacock changes in the top two commits are:
+
+- **Peacock boot menu and logo.** The framebuffer shows the Peacock logo and a
+  boot menu instead of the stock lk2nd screen.
+- **Partition probing.** lk2nd parses the GPT itself so it can see the nested
+  `peacock_boot` / `peacock_root` layout that PRP writes inside a container
+  partition. Without this, lk2nd cannot find the Peacock boot partition.
+- **extlinux changes.** A boot entry without a `dtb`/`fdtdir` can fall back to
+  ATAGS instead of refusing to boot, and the DTB/overlay path is handled
+  independently of the kernel load.
+- **A/B boot handling.** On devices with no separate recovery partition,
+  recovery mode uses `boot_a` as the recovery payload slot.
+- **Device-tree support.** Adds the Samsung jflte DTS under the msm8960 bundle
+  in `91d6aaa4`; the msm8960 splash handling and the rest of the changes above
+  are in `cd788665`.
+
+The upstream lk2nd README follows unchanged below the divider.
+
+## Building
+
+The Peacock ports use the same make targets as upstream. Build directly with
+the ARM bare-metal toolchain:
+
+```sh
+make TOOLCHAIN_PREFIX=arm-none-eabi- lk2nd-msm8953
+make TOOLCHAIN_PREFIX=arm-none-eabi- lk2nd-msm8960
+```
+
+The images land at:
+
+```
+build-lk2nd-msm8953/lk2nd.img
+build-lk2nd-msm8960/lk2nd.img
+```
+
+Or build through Peacock, which uses the `bootloader` build type and stages
+the image under `/usr/share/peacock/bootloaders/`:
+
+```sh
+cd Peacock
+./peacock build-packages --device xiaomi-daisy -p lk2nd-msm8953
+./peacock build-packages --device samsung-jflte -p lk2nd-msm8960
+```
+
+The device's `device.toml` must declare `soc` (`msm8953`, `msm8960`, …) so the
+flash-set resolver picks the SoC-wide port.
+
+## Installing
+
+lk2nd is loaded from the device's boot partition, like an Android boot image.
+Flash it once with the stock bootloader's flashing interface:
+
+```sh
+# Qualcomm fastboot devices (e.g. Xiaomi Mi A2 Lite / daisy)
+fastboot flash boot lk2nd-msm8953.img
+
+# Samsung Download Mode (e.g. Galaxy S4 / jflte)
+heimdall flash --BOOT lk2nd-msm8960.img
+```
+
+On devices already running lk2nd, update it in place with
+`fastboot flash lk2nd lk2nd.img`. Once lk2nd is running, `fastboot flash boot
+boot.img` writes the actual boot image 512 KiB into the boot partition,
+leaving lk2nd itself intact (see the upstream notes below).
+
+In a PeacockOS install, the `lk2nd-<soc>` package's post-install hook does
+this automatically when PRP exports `PEACOCK_BOOT_DEV`. PRP's
+`prp-boot-target` resolves the active A/B slot (or the plain `boot`
+partition), so the same package works on both layouts. An off-device
+`ftr install` only stages the image and never touches a block device.
+
+## PeacockOS integration
+
+- `peacock-ports/device/lk2nd-msm8953/` and `lk2nd-msm8960/` build and package
+  this fork.
+- `Peacock/internal/ports/flashset.go` resolves `lk2nd-<soc>` from
+  `device.toml`.
+- `PRP/initramfs/rootfs/usr/bin/prp-boot-target` chooses the flash target;
+  `prp-install` exports it before the bootloader install step.
+- `PRP/README.md` documents the recovery/install flow.
+
+---
+
 # lk2nd
 lk2nd is a custom bootloader for many different devices based on Qualcomm
 system-on-chips (SoCs), including smartphones, tablets, smartwatches and a few
